@@ -5,8 +5,11 @@ use boringtun::device::drop_privileges::drop_privileges;
 use boringtun::device::{DeviceConfig, DeviceHandle};
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, Command};
-use daemonize::{Daemonize, Outcome};
+use nix::sys::stat::{umask, Mode};
+use nix::sys::wait::{waitpid, WaitStatus};
+use nix::unistd::{dup2_stderr, dup2_stdin, dup2_stdout, fork, setsid, ForkResult};
 use std::fs::File;
+use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::process::exit;
 use tracing::Level;
@@ -24,6 +27,40 @@ fn check_tun_name(v: &str) -> Result<String, String> {
     {
         Ok(v.to_owned())
     }
+}
+
+enum Outcome {
+    Parent(nix::Result<WaitStatus>),
+    Child(io::Result<()>),
+}
+
+/// Detaches from the controlling terminal with the classic double fork. The original process
+/// waits for the first child, which starts a new session and exits; the grandchild becomes the
+/// daemon, with `/tmp` as its working directory, umask 027 and stdio redirected to `/dev/null`.
+fn daemonize() -> Outcome {
+    // SAFETY: the child only performs a few syscalls before forking again or exiting.
+    match unsafe { fork() } {
+        Ok(ForkResult::Parent { child }) => Outcome::Parent(waitpid(child, None)),
+        Ok(ForkResult::Child) => Outcome::Child(daemonize_child()),
+        Err(e) => Outcome::Parent(Err(e)),
+    }
+}
+
+fn daemonize_child() -> io::Result<()> {
+    std::env::set_current_dir("/tmp")?;
+    setsid()?;
+    umask(Mode::from_bits_truncate(0o027));
+
+    // SAFETY: the intermediate process exits immediately without touching shared state.
+    if let ForkResult::Parent { .. } = unsafe { fork() }? {
+        exit(0);
+    }
+
+    let devnull = File::options().read(true).write(true).open("/dev/null")?;
+    dup2_stdin(&devnull)?;
+    dup2_stdout(&devnull)?;
+    dup2_stderr(&devnull)?;
+    Ok(())
 }
 
 fn main() {
@@ -140,9 +177,7 @@ fn main() {
             .with_ansi(false)
             .init();
 
-        let daemonize = Daemonize::new().working_directory("/tmp");
-
-        match daemonize.execute() {
+        match daemonize() {
             Outcome::Parent(Ok(_)) => {
                 let mut b = [0u8; 1];
                 if sock2.recv(&mut b).is_ok() && b[0] == 1 {
